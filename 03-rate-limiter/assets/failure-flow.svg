@@ -1,33 +1,35 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="440" height="910" viewBox="0 0 440 910" preserveAspectRatio="xMidYMid meet" role="img" aria-labelledby="title desc">
-<title id="title">Failure response</title>
-<desc id="desc">A control-plane outage uses last-known-good policy while grants still expire. If Redis or the allocator is unavailable, gateways continue using valid local quota. When local quota is exhausted or the grant expires, endpoint-specific fallback applies: balance may use limited fail-open behavior, payment may use a small predefined allowance or fail closed, and login or OTP fail closed without trustworthy enforcement.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="440" height="900" viewBox="0 0 440 900" preserveAspectRatio="xMidYMid meet" role="img" aria-labelledby="title desc">
+<title id="title">Sequential rate-limiter failure response</title>
+<desc id="desc">If the allocator or Redis is unavailable, a gateway continues using valid local quota. If the allocator recovers before local exhaustion, replenishment resumes. Otherwise endpoint-specific fallback applies: balance may use limited fail-open behavior, payment may use a predefined allowance or fail closed, and login or OTP fail closed.</desc>
 <defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8" fill="#42647b"/></marker></defs>
 <rect width="100%" height="100%" fill="white"/>
 <g font-family="Arial, Helvetica, sans-serif" fill="#162b3b">
-<text x="20" y="34" font-size="22" font-weight="700">Failure response</text>
+<text x="20" y="34" font-size="22" font-weight="700">Allocator / Redis failure</text>
 <rect x="20" y="64" width="400" height="104" rx="12" fill="#fff6df" stroke="#c79d42"/>
-<text x="34" y="92" font-size="20" font-weight="700">Control plane unavailable</text>
-<text x="34" y="120" font-size="19" font-weight="400">Use last-known-good policy</text>
-<text x="34" y="148" font-size="19" font-weight="400">Track age; respect grant expiry</text>
-<rect x="20" y="204" width="400" height="104" rx="12" fill="#fff6df" stroke="#c79d42"/>
-<text x="34" y="232" font-size="20" font-weight="700">Allocator / Redis unavailable</text>
-<text x="34" y="260" font-size="19" font-weight="400">Use remaining valid local quota</text>
-<text x="34" y="288" font-size="19" font-weight="400">Bound refill timeout and retries</text>
-<path d="M220 308 V334" fill="none" stroke="#42647b" stroke-width="2" marker-end="url(#arrow)"/>
-<rect x="20" y="344" width="400" height="104" rx="12" fill="#fdeeee" stroke="#c78585"/>
-<text x="34" y="372" font-size="20" font-weight="700">Local quota exhausted / grant expired</text>
-<text x="34" y="400" font-size="19" font-weight="400">Apply endpoint fallback policy</text>
-<text x="34" y="428" font-size="19" font-weight="400">Do not wait indefinitely for recovery</text>
-<rect x="20" y="484" width="400" height="104" rx="12" fill="#edf8ef" stroke="#7aaa82"/>
-<text x="34" y="512" font-size="20" font-weight="700">Balance inquiry</text>
-<text x="34" y="540" font-size="19" font-weight="400">Local fallback; fail open if needed</text>
-<text x="34" y="568" font-size="19" font-weight="400">Retain downstream safety limits</text>
-<rect x="20" y="624" width="400" height="104" rx="12" fill="#fff6df" stroke="#c79d42"/>
-<text x="34" y="652" font-size="20" font-weight="700">Payment initiation</text>
-<text x="34" y="680" font-size="19" font-weight="400">Small predefined allowance if designed</text>
-<text x="34" y="708" font-size="19" font-weight="400">Otherwise fail closed</text>
-<rect x="20" y="764" width="400" height="104" rx="12" fill="#fdeeee" stroke="#c78585"/>
+<text x="34" y="94" font-size="20" font-weight="700">Valid local quota remains</text>
+<text x="34" y="126" font-size="19">Continue serving locally</text>
+<text x="34" y="152" font-size="19">Keep refill retries short and bounded</text>
+<path d="M220 168 V196" fill="none" stroke="#42647b" stroke-width="2" marker-end="url(#arrow)"/>
+<rect x="20" y="206" width="400" height="104" rx="12" fill="#eff6fb" stroke="#6b97b3"/>
+<text x="34" y="236" font-size="20" font-weight="700">Does the allocator recover?</text>
+<text x="34" y="268" font-size="19">Yes → refill and resume normally</text>
+<text x="34" y="294" font-size="19">No → continue until local exhaustion</text>
+<path d="M220 310 V338" fill="none" stroke="#42647b" stroke-width="2" marker-end="url(#arrow)"/>
+<rect x="20" y="348" width="400" height="92" rx="12" fill="#fdeeee" stroke="#c78585"/>
+<text x="34" y="378" font-size="20" font-weight="700">Local quota is exhausted</text>
+<text x="34" y="410" font-size="19">Apply endpoint-specific fallback</text>
+<path d="M220 440 V468" fill="none" stroke="#42647b" stroke-width="2" marker-end="url(#arrow)"/>
+<rect x="20" y="478" width="400" height="104" rx="12" fill="#edf8ef" stroke="#7aaa82"/>
+<text x="34" y="508" font-size="20" font-weight="700">Balance inquiry</text>
+<text x="34" y="540" font-size="19">Limited fail-open behavior may apply</text>
+<text x="34" y="566" font-size="19">Downstream safety limits still apply</text>
+<rect x="20" y="620" width="400" height="104" rx="12" fill="#fff6df" stroke="#c79d42"/>
+<text x="34" y="650" font-size="20" font-weight="700">Payment initiation</text>
+<text x="34" y="682" font-size="19">Predefined allowance only if designed</text>
+<text x="34" y="708" font-size="19">Otherwise fail closed</text>
+<rect x="20" y="762" width="400" height="104" rx="12" fill="#fdeeee" stroke="#c78585"/>
 <text x="34" y="792" font-size="20" font-weight="700">Login / OTP</text>
-<text x="34" y="820" font-size="19" font-weight="400">Fail closed without safe enforcement</text>
-<text x="34" y="848" font-size="19" font-weight="400">State loss must not reset allowance</text>
-</g></svg>
+<text x="34" y="824" font-size="19">Fail closed without trustworthy state</text>
+<text x="34" y="850" font-size="19">Never reset into a fresh allowance</text>
+</g>
+</svg>
