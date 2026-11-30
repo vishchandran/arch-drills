@@ -6,9 +6,9 @@
 
 A bank's Balance API handles **8,000 requests per second normally** and **20,000 RPS at peak**. One corporate customer has hundreds of employees using the same account, while a misconfigured application begins sending thousands of unnecessary requests. The bank must contain the noisy client without unfairly blocking legitimate users or adding material latency to every balance request.
 
-That creates the central design question: **how can twelve API Gateways enforce one fair customer quota while remaining fast and available?** A counter on each gateway is fast but multiplies the quota. A shared Redis counter is globally coordinated but puts a network dependency on every request. The selected design combines the useful properties of both: gateways enforce **guaranteed local quota**, while regional Redis-backed allocators provide **shared burst capacity** through asynchronous, time-bounded grants.
+That creates the central design question: **how can twelve API Gateways enforce one fair customer quota while remaining fast and available?** A counter on each gateway is fast but multiplies the quota. A shared Redis counter coordinates the fleet but puts a network dependency on every request. The selected design gives each gateway a portion of quota to spend locally. When it runs low, it asynchronously requests another chunk from a regional shared pool. Later sections name this pattern **guaranteed local quota + shared burst capacity**.
 
-The control plane defines and distributes versioned policy. The gateway data plane makes deterministic local decisions. Regional allocators coordinate quota outside the normal request path. Banking services still enforce concurrency and downstream safety because a request can be within customer quota and still overload a dependency. Exact vendors, SLOs, lease durations, regional recovery objectives, and named owners remain implementation decisions rather than claims established by the drill.
+Customer requests are decided locally at the gateway. Policy distribution and shared-quota allocation happen outside that normal path. Later sections separate these responsibilities into the data plane and control plane. Banking services still enforce concurrency and downstream safety because a request can be within customer quota and still overload a dependency. Exact vendors, SLOs, grant durations, regional recovery objectives, and named owners remain implementation decisions rather than claims established by the drill.
 
 ## Contents
 
@@ -48,6 +48,8 @@ Protect `GET /accounts/{id}/balance` against runaway clients, bots, abuse, and u
 | Client response | Allow or reject; HTTP 429 on quota exhaustion<br>**Consequence:** Supply Retry-After where meaningful; clients add jitter and progressive backoff. |
 | Latency mutation | Gateway overhead below 5 ms p95 while Redis reaches 25 ms p95<br>**Consequence:** Decide locally and replenish quota asynchronously before exhaustion. |
 
+The distributed problem appears immediately. If each of twelve gateways independently enforces the full `120 requests/minute` user quota, the fleet can admit `12 × 120 = 1,440 requests/minute`. Each gateway is locally correct, but all twelve together enforce the wrong limit. The system must coordinate one customer budget without making every request wait for shared state.
+
 **Scope boundary.** Exact production quotas, SLOs, lease durations, clock tolerance, emergency budgets, Redis topology, durability policy, and regional recovery targets were not finalized. The later 10-gateway and 100,000 RPS scenarios change assumptions deliberately; they are not baseline forecasts. Authentication and payment correctness remain separate controls.
 
 ## Rate-Limiting Fundamentals
@@ -70,60 +72,71 @@ A corporate NAT or proxy can make thousands of legitimate users appear under one
 
 ## Final Architecture
 
-The diagrams separate request enforcement, failure behavior, and AI-governed policy changes so each view remains readable on GitHub web and mobile.
+The design has two flows. The first serves customer requests entirely at the gateway. The second replenishes local quota in the background. Keeping them separate is the central latency decision.
 
-### Request path and quota replenishment
+### Normal request path
 
 ![Request path from client identity through local rate-limit enforcement to downstream services](assets/request-path.svg)
 
 [Open the scalable diagram](assets/request-path.svg)
 
-The load balancer and gateway route requests. The gateway evaluates cached policy and valid local quota without waiting for Redis. A valid grant permits consumption only while every applicable identity, tenant, endpoint and downstream safety rule allows it.
+The load balancer routes traffic to a healthy gateway. The gateway identifies the subject, reads cached policy, and consumes locally available quota. **The normal request does not wait for Redis.** If quota exists, the request reaches the Banking Service. If quota is exhausted, the gateway returns HTTP 429.
 
-### Quota allocation and policy distribution
+### Quota replenishment path
 
 ![Asynchronous quota replenishment and control-plane policy distribution](assets/quota-control-plane.svg)
 
 [Open the scalable diagram](assets/quota-control-plane.svg)
 
-Redis coordinates quota ownership; it does not redirect traffic. The control plane is logically centralized and may be replicated. Policies and grants reach gateways outside the normal request path. Gateways request more capacity before local quota is exhausted, and install only valid time-bounded grants.
+Gateways keep enough quota locally for normal traffic. When one starts running low, it asks the regional allocator for another chunk from the shared pool. The allocator reserves that quota atomically in Redis and returns it as a time-limited **quota grant**, also called a lease. The gateway installs the grant and continues making local decisions.
 
-### Failure behavior
-
-![Failure response distinguishes policy outage, quota dependency failure, and expired grants](assets/failure-flow.svg)
-
-[Open the scalable diagram](assets/failure-flow.svg)
-
-Failure policy is endpoint-specific. Balance inquiry can tolerate temporary approximation; payment initiation needs bounded emergency capacity or rejection; login and OTP require trustworthy enforcement. Cached policy and valid quota ownership are separate: a control-plane outage does not extend an expired grant.
-
-### Control and data planes
-
-The **control plane** defines quotas, versions policies, allocates regional budgets, issues or renews grants, and governs rollout. The **data plane** receives policy, consumes locally granted capacity, and makes the per-request allow/reject decision. Redis is a regional coordination mechanism used by the control plane; it is not a request router.
-
-### Why the architecture evolved
-
-The first distributed design was straightforward:
-
-`API Gateway → Redis quota check → Banking Service`
-
-Every gateway would increment the same logical counter, so the fleet could enforce one global user limit. That fixes correctness, but it makes every request wait for Redis. At 20,000 RPS, Redis receives at least 20,000 operations per second, and potentially several times more when user, account, tenant, endpoint, and global rules are checked separately. Redis latency and availability become gateway latency and availability.
-
-The constraint mutation made that coupling unacceptable: **Redis rises from 1 ms to 25 ms p95 while gateway overhead must remain below 5 ms p95**. The request path therefore changed to:
-
-`API Gateway with valid local quota → Banking Service`
-
-The gateway consumes quota locally and replenishes asynchronously before it runs out. Redis still protects the shared budget, but it is now a quota-allocation dependency instead of a synchronous per-request dependency. This preserves fast admission while bounding how much capacity the distributed gateway fleet can spend.
+Redis coordinates shared quota. The gateway enforces requests. The load balancer routes traffic. Redis does not route requests.
 
 ## End-to-End Flow
 
-1. **Identify.** Edge controls screen coarse abuse; the gateway authenticates and derives trusted user, tenant/API-key, account, and endpoint policy dimensions.
-2. **Evaluate locally.** Read the last-known-good policy, verify grant validity, and apply the selected bucket/counter plus relevant concurrency and capacity checks.
-3. **Admit or reject.** Consume local capacity atomically and forward admitted traffic to the banking service. Known quota exhaustion returns **429 Too Many Requests**, with meaningful Retry-After guidance. Dependency failure follows the endpoint's fallback policy.
-4. **Replenish early.** At a low-water mark, asynchronously request a chunk from the regional allocator. The exercise suggests **20–30% remaining**; tune this against consumption and refill latency. Redis atomically reserves available shared capacity; the gateway accepts a valid grant.
-5. **Bound degradation.** If refill fails before local capacity runs out, continue within valid remaining quota. Once exhausted or expired, apply the endpoint-specific fallback or reject; do not wait indefinitely for Redis.
-6. **Protect downstreams.** Services enforce concurrency, bounded queues, load shedding, backpressure, and circuit breakers as required, including for internal callers and retries that bypass the gateway.
+### Normal request flow
 
-**Evolution retained.** The earlier flow borrowed synchronously after local exhaustion. The latency mutation improved it to prefetch before exhaustion, making Redis a replenishment dependency rather than a per-request dependency. Client retries use Retry-After plus random jitter; identical delays synchronize thousands of clients into a thundering herd.
+1. **Receive the request.** The load balancer sends it to a healthy gateway.
+2. **Identify the subject.** The gateway authenticates the caller and derives the trusted user, tenant/API key, account, endpoint, and relevant IP signal.
+3. **Load policy locally.** The gateway uses its cached, versioned rate-limit policy.
+4. **Check local quota.** It verifies that its current grant is valid and that local quota remains.
+5. **Allow or reject.** Available quota is consumed atomically and the request is forwarded. Exhausted quota returns **HTTP 429 Too Many Requests**.
+6. **Protect the service.** The Banking Service applies concurrency limits, backpressure, load shedding, or circuit breakers where needed.
+
+Rate limiting happens before expensive downstream work where possible. Service protection is still required because internal traffic may bypass the gateway, requests can remain within quota while a dependency is overloaded, and long-running requests can create high concurrency even at acceptable RPS.
+
+### HTTP 429 and retry behavior
+
+```http
+HTTP/1.1 429 Too Many Requests
+Retry-After: 5
+```
+
+A 429 means the client exhausted an applicable quota. `Retry-After` may indicate when capacity should become available, but clients should add random jitter and progressively back off. If every client retries exactly five seconds later, the system receives another synchronized burst.
+
+**Quota exhaustion and limiter failure are different.** Known quota exhaustion produces 429. If Redis or the allocator is unavailable, the gateway first uses its still-valid local quota; after that it follows the endpoint-specific failure policy described later.
+
+### Quota replenishment flow
+
+1. **Detect low local quota.** The exercise proposes refilling when roughly **20–30% remains**, rather than waiting for zero.
+2. **Request asynchronously.** The gateway asks the regional quota allocator for another chunk while customer requests continue locally.
+3. **Reserve shared capacity.** The allocator atomically checks and subtracts capacity from the Redis-backed shared pool.
+4. **Return a grant.** The response states how much quota the gateway may use and when that ownership expires.
+5. **Install locally.** The gateway adds the valid chunk to local quota and continues making real-time allow/reject decisions.
+
+Refilling early keeps allocator latency away from customer requests. Waiting until zero would make the next request depend on Redis and allocator response time.
+
+### Why Redis-per-request was not the final design
+
+The first distributed design was `Gateway → Redis counter → Banking Service`. It was attractive because all gateways updated one shared counter and therefore enforced one real quota. It was rejected as the final request path because every request inherited Redis latency and availability.
+
+At 20,000 RPS, Redis would receive at least 20,000 operations per second, and potentially more when user, account, tenant, endpoint, and global rules are checked. The decisive mutation raised Redis latency from about **1 ms to 25 ms p95**, while gateway overhead had to remain below **5 ms p95**. Redis therefore moved from the synchronous request path to asynchronous quota allocation.
+
+### Control plane and data plane
+
+The **data plane** is the gateway's real-time work: receive policy, keep valid local quota, consume a token, allow or reject, and return 429. The **control plane** defines and versions policy, distributes it, allocates regional budgets, issues or renews grants, governs rollout and rollback, and records audit history.
+
+Redis stores shared quota and allocation state for allocator/control-plane logic. It is not a load balancer, request router, or Banking Service.
 
 ## Component Responsibilities
 
@@ -132,7 +145,7 @@ The gateway consumes quota locally and replenishes asynchronously before it runs
 | Edge / load balancer | Coarse abuse checks and routing to healthy gateways<br>**Boundary:** Entry-tier failure can block otherwise healthy services. |
 | Gateway data plane | Authenticate, apply cached policy, consume local quota, allow/reject, return 429<br>**Boundary:** Lost local state requires conservative recovery; independent full quotas over-admit. |
 | Control plane | Define quotas, publish/version policies, allocate regional budgets, issue/renew/revoke leases, audit and govern rollout<br>**Boundary:** Cached policy can continue, but freshness and grant validity are separate concerns. |
-| Regional allocator / Redis | Reserve shared capacity atomically and hold coordination state<br>**Boundary:** Slowness impairs replenishment; state loss can invalidate accounting. Redis does not route requests. |
+| Regional allocator / Redis | Reserve shared capacity atomically and hold shared quota and allocation state<br>**Boundary:** Slowness impairs replenishment; state loss can invalidate accounting. Redis does not route requests. |
 | Banking services | Enforce in-flight limits, load shedding, backpressure and circuit breakers<br>**Boundary:** A customer within quota can still overload a slow dependency. |
 | Telemetry / asynchronous AI | Detect anomalies and recommend governed policy changes<br>**Boundary:** Analysis can lag or stop without blocking requests. |
 
@@ -144,12 +157,12 @@ Policy distribution and lease issuance/renewal belong to the **control plane** i
 |---|---|
 | **Accepted:** authenticated user first, layered limits | Preserves fairness across shared corporate networks/accounts<br>**Trade-off:** IP remains useful for abuse, but a strict shared-IP quota can block healthy users. |
 | **Accepted:** gateway enforcement plus service protection | Rejects early while protecting bypass/internal paths<br>**Trade-off:** Clients cannot be trusted to enforce their own quotas. |
-| **Rejected:** full policy independently on each gateway | 12 × 120/min admits 1,440/min; ten burst-100/refill-20 buckets permit burst 1,000 and 200 RPS<br>**Alternative:** Allocate portions of the policy or coordinate shared state. |
+| **Rejected:** full policy independently on each gateway | Multiplies the customer quota across the fleet; ten burst-100/refill-20 buckets permit burst 1,000 and 200 RPS<br>**Alternative:** Allocate portions of the policy or coordinate shared state. |
 | **Baseline, then refined:** shared Redis per request | One logical counter closes the fleet-wide accounting gap<br>**Trade-off:** Network latency, availability coupling, operations per request and hot keys motivate local grants. |
 | **Rejected:** GET → decide → INCR; polling who asked first | Concurrent callers can spend the same final slot<br>**Alternative:** Atomic updates/reservations establish one allocation outcome. |
 | **Accepted:** guaranteed local quota + shared burst | Keeps normal requests local and helps busy gateways borrow<br>**Trade-off:** Static slices strand capacity; shared capacity remains finite. |
 | **Rejected:** Redis redirects to quiet gateways | Quota coordination is distinct from request routing<br>**Alternative:** Load balancer/gateway owns routing. |
-| **Accepted:** leases, expiry, renewal and fencing | Limits stranded ownership and stale-grant use<br>**Trade-off:** Heartbeat loss alone does not prove a gateway is dead. |
+| **Accepted:** time-limited grants, renewal and generation checks | Limits stranded ownership and prevents an old grant from becoming valid again<br>**Trade-off:** Heartbeat loss alone does not prove a gateway is dead. |
 | **Rejected:** consistent hashing fixes one hot customer | One key still maps to one shard<br>**Alternative:** Split bounded allocations and reduce coordination with local consumption. |
 | **Accepted:** regional quotas and cached policy | Supports low latency and regional independence<br>**Trade-off:** Fragmentation, stale policy and explicit consistency choices remain. |
 | **Rejected:** critical always means fail closed; AI decides requests | Endpoint risk differs; model calls add latency and nondeterminism<br>**Alternative:** Govern fallback per endpoint and keep AI advisory. |
@@ -166,33 +179,45 @@ Policy distribution and lease issuance/renewal belong to the **control plane** i
 
 ### Fixed window counter
 
-For a `120 requests/minute` policy, the limiter stores one counter for the current minute. Each request atomically increments it; values up to 120 are admitted and later requests are rejected. A TTL removes the key after the window is no longer needed.
-
-The benefit is simplicity: one small counter per subject and rule. The limitation is the boundary burst. A client can send 120 requests at `10:51:59`, then another 120 at `10:52:01` after the counter resets. Both windows are valid, but 240 requests arrive in about two seconds. Fixed windows remain reasonable when this burst is safe and low operational cost matters more than rolling precision.
+- **What it does:** Stores one counter for a named interval. For `120 requests/minute`, values through 120 are admitted and later requests are rejected; TTL removes obsolete state.
+- **Best use:** Simple, inexpensive policies where exact rolling behavior is unnecessary.
+- **Main drawback:** The boundary burst. A client can send 120 requests at `10:51:59` and another 120 at `10:52:01`, producing 240 requests in about two seconds.
 
 ### Sliding window log and counter
 
-A **sliding window log** stores every request timestamp. At decision time, it removes timestamps older than 60 seconds and counts the rest. That gives accurate rolling enforcement, but at 20,000 RPS it creates substantial memory, insertion, and cleanup work.
+**Sliding window log**
 
-A **sliding window counter** stores aggregate buckets instead. Halfway through a minute, it estimates recent use as `50% of the previous minute + all of the current minute`. With 100 requests in the previous minute and 40 in the current minute, the estimate is `100 × 0.5 + 40 = 90`; a 120 limit leaves about 30 requests. The estimate is compact and avoids the fixed-window cliff, but it is approximate. “Log versus counter” means individual timestamps versus aggregate totals, not milliseconds versus seconds.
+- **What it does:** Stores every request timestamp and counts only entries inside the rolling interval.
+- **Best use:** Precise, lower-volume policies.
+- **Main drawback:** At 20,000 RPS, timestamp storage and cleanup become expensive.
+
+**Sliding window counter**
+
+- **What it does:** Estimates rolling use from aggregate buckets. Halfway through a minute, `100 previous × 0.5 + 40 current = 90`.
+- **Best use:** High-volume policies needing smoother boundaries without per-request timestamps.
+- **Main drawback:** The result is approximate. Log versus counter means individual timestamps versus aggregate totals, not milliseconds versus seconds.
 
 ### Token bucket
 
-The token bucket separates burst size from sustained rate. For the exercise, a bucket holds **10 tokens** and refills at **2 tokens per second**. If it is full, ten requests can pass immediately. The bucket is then empty; further traffic can proceed only as new tokens arrive or after the client waits for the bucket to refill.
+- **What it does:** Spends tokens and refills them over time. A bucket with **10 tokens** and a **2-token/second refill** permits ten immediate requests, then sustains roughly two per second.
+- **Best use:** Interactive APIs where short legitimate bursts are normal. This was selected for the mobile-balance example.
+- **Main drawback:** Distributed buckets still need coordinated allocation; giving every gateway a full bucket multiplies the policy.
 
-**Bucket capacity controls the permitted burst. Refill rate controls long-term traffic.** Unused capacity can accumulate only up to the bucket maximum, so a quiet client earns a bounded burst rather than unlimited credit. This behavior fits mobile and interactive APIs where brief legitimate bursts are normal.
+**Bucket capacity = allowed burst. Refill rate = sustained rate.**
 
 ### Leaky bucket
 
-The leaky bucket protects a downstream that cannot safely absorb bursts. If ten requests arrive together and the drain rate is two per second, the limiter holds them in a bounded queue and releases two each second. New requests are rejected or dropped when the queue is full.
+- **What it does:** Holds arrivals in a bounded queue and drains them at a fixed rate. Ten arrivals with a two-per-second drain reach the downstream two at a time.
+- **Best use:** Downstreams such as the legacy fraud service that require smooth traffic.
+- **Main drawback:** Queueing adds latency and must be bounded; overflow needs a clear rejection/drop contract.
 
-This smooth output is useful for the legacy fraud service, but queueing adds latency and acceptance ambiguity. The queue must be bounded, and synchronous callers need a clear timeout and rejection contract. Token bucket permits a controlled burst; leaky bucket reshapes a burst into a steady output rate.
+Token bucket permits a controlled burst. Leaky bucket reshapes a burst into steady output.
 
 ## Data & Consistency
 
 ### Why independent gateway counters fail
 
-The user policy is **120 requests per minute across twelve gateways**. If every gateway maintains its own full 120-request counter, the user can send 120 through each instance and receive `12 × 120 = 1,440 requests/minute`. Local counters are individually correct but collectively enforce the wrong policy.
+In the earlier `12 × 120 = 1,440 requests/minute` example, local counters are individually correct but collectively enforce the wrong policy.
 
 A shared Redis key such as `rate:user123:balance:2026-09-13T10:51` identifies the subject, endpoint, and window. Every gateway updates the same logical state. The key's value records usage; the TTL removes obsolete window state.
 
@@ -214,7 +239,7 @@ When a busy gateway approaches its low-water mark, it asynchronously requests a 
 
 A gateway granted 500 requests may use 50 and then crash. Without expiry, the remaining 450 stay stranded forever. The allocator therefore issues a time-bounded grant, and the gateway renews it while healthy.
 
-A missing heartbeat creates suspicion, not proof of death. During a network partition, the gateway may still be alive and serving customers while the allocator can no longer hear it. If the allocator immediately reassigns the same quota, both gateways can spend it. Short explicit expiry, grant versions or fencing, and conservative reallocation reduce this double-spend risk. The gateway must stop using an expired grant even when it cannot reach the allocator.
+A missing heartbeat creates suspicion, not proof of death. During a network partition, the gateway may still be alive and serving customers while the allocator can no longer hear it. If the allocator immediately reassigns the same quota, both gateways can spend it. A short expiry limits how long ownership lasts. **Fencing prevents an old or isolated gateway from continuing to spend quota after ownership has moved.** The gateway must stop using an expired grant even when it cannot reach the allocator.
 
 **Production clarification:** expiry does not reveal how many tokens were spent. Reclaim only provably unused capacity, or conservatively wait for the accounting window to end. Gateways must stop using expired grants; a fencing number alone cannot stop an isolated local decision unless validity is enforced. Clock safety, grant retry deduplication, restart recovery, and failover accounting must be specified before promising exact enforcement. Cached policy does not extend an expired lease.
 
@@ -226,6 +251,8 @@ Strict, non-overlapping regional allocations can preserve a global cap if accoun
 
 The main scaling problem is not only total Redis throughput. Distribution can be uneven: some gateways receive much more of one customer's traffic than others, and some customers concentrate a large fraction of all quota checks on one key.
 
+Suppose a customer receives **12,000 RPS across twelve gateways** and each gateway gets a static 1,000 RPS allocation. Gateway A may receive 3,000 RPS while Gateway B receives only 200. Gateway A rejects after 1,000 even though Gateway B still has 800 unused. One gateway has run out while another has unused quota; this is **quota fragmentation**.
+
 | Pressure | Response and trade-off |
 |---|---|
 | 20,000 RPS with multiple policy dimensions | Per-request shared checks may exceed 20,000 Redis operations/sec. Consume local chunks and measure coordination cost. |
@@ -235,11 +262,15 @@ The main scaling problem is not only total Redis throughput. Distribution can be
 | Fleet growth | Reallocate the existing budget; new gateways must not mint a new full customer quota. |
 | Slow fraud service | Cap in-flight work at the example's 2,000; release slots on completion, failure, or timeout. An RPS limit alone does not bound active work. |
 
-This uneven-allocation problem is **quota fragmentation**. Globally, the customer may still have unused capacity; locally, the busy gateway has none. Shared burst borrowing recovers some stranded quota without returning Redis to every request.
+Shared burst borrowing recovers some stranded quota without returning Redis to every request. Larger chunks reduce Redis calls but strand more quota when a gateway crashes; smaller chunks reduce stranded quota but increase coordination traffic. Adding a gateway must redistribute the existing customer budget—it must not mint another full quota.
 
 A **hot key** is different. If one customer generates 40% of all checks, ordinary sharding still maps that one key to one Redis shard. Consistent hashing reduces key movement when cluster membership changes; it does not split one hot key. Gateway-local grants and bounded hierarchical sub-allocations spread consumption while the shared allocator coordinates less frequently.
 
 ## Reliability & Failure Modes
+
+![Failure response when the allocator, Redis, policy control plane, or local grant becomes unavailable](assets/failure-flow.svg)
+
+[Open the scalable failure-flow diagram](assets/failure-flow.svg)
 
 Failure policy follows the consequence of admitting too much traffic versus denying legitimate traffic. **Fail open** allows the request when the limiter cannot establish a decision. **Fail closed** rejects it. **Bounded emergency capacity** admits only a small, predefined local allowance while shared enforcement is unavailable. “Critical” does not automatically mean fail closed; the endpoint's abuse, financial, availability, and downstream risks determine the choice.
 
@@ -259,17 +290,11 @@ When a gateway crashes, some granted quota may remain unused. The allocator wait
 
 Regional budgets allow another region to continue independently, but they can strand capacity and create temporary global approximation. Balance inquiry accepts limited over-admission in exchange for availability. OTP needs conservative regional allocation or tighter coordination. If Redis state is lost, OTP must not reset its counter to zero and give an attacker a fresh allowance; use trustworthy recent state, a restrictive fallback, or fail closed.
 
-| Failure / endpoint | Containment and recovery |
-|---|---|
-| Control plane unavailable for ten minutes | Continue last-known-good cached policy<br>**Protection:** Track version/age, alert, and define maximum staleness for high-risk rules. Leases still expire independently. |
-| Redis slow or unavailable | Use short timeouts, continue valid local allocations, and apply endpoint fallback when necessary<br>**Protection:** Replenishment must not stall request handling. |
-| Balance inquiry | Fail open for limiter uncertainty; use local fallback state<br>**Protection:** Tolerate temporary approximation while retaining downstream safety controls. |
-| Payment initiation | Fail closed, or use a small bounded local emergency quota if explicitly designed<br>**Protection:** Never admit unlimited payment traffic because Redis is unavailable. |
-| Login / OTP | Fail closed when trustworthy enforcement is unavailable<br>**Protection:** Restrictive fallback must preserve brute-force and OTP-abuse controls. |
-| Redis state lost | Balance can use local state with limited over-admission<br>**Protection:** OTP must not reset to zero and issue a fresh quota; use trustworthy recent state, restrictive fallback, or fail closed. |
-| Gateway crash / network partition | Expire ownership and recover conservatively<br>**Protection:** Prevent stale spending and unsafe reclaim of possibly consumed tokens. |
-| Bad global policy, such as OTP = 0/min | Validate, approve, canary, monitor and roll back<br>**Protection:** Versioned last-known-good configuration and an audit trail constrain blast radius. |
-| Synchronized retries | Return Retry-After and require client jitter plus progressive backoff<br>**Protection:** Identical retry delays reproduce the spike. |
+### Bad policy and retry storms
+
+A policy such as `OTP = 0/min` can block every customer even when all infrastructure is healthy. Validate ranges and references, require approval for sensitive changes, version every policy, canary it, monitor customer outcomes, and restore the last-known-good version when checks fail.
+
+Synchronized retries can turn a controlled rejection into another spike. Return `Retry-After` where meaningful, but require client jitter and progressive backoff so thousands of clients do not retry at the same instant.
 
 Known quota exhaustion and inability to establish safe enforcement are different conditions. The drill chose 429 for exhaustion; dependency-failure response codes and retry contracts remain implementation decisions.
 
@@ -294,6 +319,12 @@ These controls solve different problems. Authentication establishes who is calli
 
 Agree SLI/SLO definitions, alert thresholds, and rollback triggers before launch. None of the exercise values is evidence that a production system passed these checks.
 
+Diagnostic combinations matter more than isolated metrics:
+
+- **High 429 rate + healthy gateway and downstreams** can mean the policy is too strict or legitimate demand changed.
+- **High Redis latency + healthy gateway request latency** shows that local enforcement is successfully isolating the request path.
+- **Shared pool depletion** points to an entitlement, demand, allocation, or platform-capacity problem—not merely a Redis problem.
+
 ## Constraint Mutations
 
 | Changed constraint | Response and correction |
@@ -308,13 +339,16 @@ The priority is **downstream safety ceiling → tenant quota → individual-user
 
 | Challenge | Outcome retained |
 |---|---|
-| Two gateways see 119/120 | Atomic update admits only one final slot. |
-| Two gateways request the same shared 500 | Atomic reservation prevents double allocation. |
-| A partition looks like a crashed gateway | Heartbeat absence is insufficient; enforce expiry and safe ownership transfer. |
-| One hot key overwhelms a shard | Consistent hashing moves ownership; it does not distribute that key's checks. |
-| Global OTP counter disappears | Do not reset abuse history into fresh entitlement. |
-| OTP policy becomes zero globally | Policy validation and staged rollout address the cause; checking backup counters does not validate configuration. |
-| AI proposes 20,000 RPS → 500 RPS for a healthy customer | Validate entitlement and history; bound changes, approve, canary, and roll back on impact. |
+| Why not give every gateway the full quota? | Twelve gateways would multiply 120/min into 1,440/min. Allocate portions of one shared budget. |
+| Why not check Redis on every request? | It enforces one counter but makes gateway latency and availability depend on Redis. Local quota keeps Redis out of the normal path. |
+| What if two gateways see 119/120? | One atomic check-and-update admits only one final request. |
+| What if two gateways request the same shared 500? | Atomic reservation prevents both from receiving the same quota. |
+| What if a gateway crashes while holding quota? | Its grant expires; unused capacity is reclaimed only under the safe ownership-transfer contract. |
+| Does a missing heartbeat prove the gateway is dead? | No. It may be partitioned and still serving. Expiry and fencing prevent stale spending. |
+| Does consistent hashing fix one hot customer? | No. It distributes many keys but still places one key on one shard. Local grants reduce repeated coordination. |
+| What if the OTP counter disappears? | Do not reset abuse history into a fresh allowance. Use trustworthy state, restrictive fallback, or fail closed. |
+| What if policy accidentally changes OTP to zero? | Validation, approval, canary, monitoring and rollback constrain the blast radius. |
+| Why not let AI decide each request? | Synchronous AI adds latency, nondeterminism, cost, availability coupling and governance risk. |
 
 ## AI Intersection
 
@@ -334,7 +368,10 @@ Organize by cross-team outcomes rather than naming teams alone.
 |---|---|
 | Enforcement & Gateway Integration | Subjects, algorithms, endpoint fallback, 429 behavior and service protection<br>**Accountable function:** Gateway with Security and service teams. |
 | Distributed Quota & Platform Reliability | Atomic reservations, leases, local grants, shared burst, hot-key mitigation, regional strategy and failover<br>**Accountable function:** Redis/Platform with Gateway and SRE. |
-| Policy, Rollout & Observability | Policy management/versioning, audit, dashboards, alerts, canary, rollback and customer-impact monitoring<br>**Accountable function:** Control-plane with Security and SRE. |
+| Service Protection | Concurrency limits, backpressure, load shedding, circuit breakers and coverage for bypass traffic<br>**Accountable function:** Banking-service owners with SRE. |
+| Policy & Security | Policy lifecycle, validation, sensitive-change approval, versioning, audit and rollback<br>**Accountable function:** Control-plane with Security. |
+| QA, Performance & Resilience | Bursts, uneven distribution, Redis latency/outage, gateway crash, partitions, state loss and regional scenarios<br>**Accountable function:** QA/Performance with Gateway, Platform and service owners. |
+| SRE & Operational Readiness | Dashboards, alerts, runbooks, capacity, operational handover and rollout monitoring<br>**Accountable function:** SRE with all service owners. |
 
 Workstreams describe outcomes rather than team names. Dates, staffing, named individuals and numerical acceptance thresholds were not assigned in the drill.
 
@@ -347,6 +384,9 @@ Workstreams describe outcomes rather than team names. Dates, staffing, named ind
 | Tenant entitlement exceeds downstream capacity | Service + capacity/business owners reconcile provisioning, isolation, and safe admission. |
 | Bad policy or AI recommendation blocks customers | Control-plane + Security enforce guardrails, canaries, audit, and rollback. |
 | Failover restores availability but loses quota history | Platform + Security verify conservative login/OTP recovery. |
+| One hot customer overloads a Redis shard | Platform reduces coordination with local grants and tests bounded sub-allocation strategies. |
+| Regional quota remains stranded during demand shifts | Platform monitors utilization and uses safe rebalancing or a governed overflow pool. |
+| Rollout produces excessive 429s | Gateway + SRE use shadow results, canaries, customer-impact signals and immediate rollback criteria. |
 | Launch gates omit real customer impact | TPM + SRE + service owners validate success metrics and rollback before expansion. |
 
 This consolidates architectural risks into delivery responsibilities; it is not a formally staffed risk register.
@@ -361,11 +401,11 @@ These are **release requirements, not completed implementation tests or signoffs
 
 | Gate | Evidence required before Go |
 |---|---|
-| Development / unit validation | Limiter logic, token arithmetic, TTL behavior, atomic operations and endpoint fail-open/fail-closed paths. |
-| E2E integration | Gateway, Redis, control plane and service dependencies work together; 429 behavior and policy propagation are verified. |
-| Performance / resilience | Representative peak and concurrent traffic, bursts, hot keys, Redis latency/failure, partitions, state loss and regional degradation. |
+| Development / unit validation | Algorithm and token arithmetic; identity selection; atomic counter/reservation; TTL and grant expiry; local exhaustion and refill thresholds. |
+| E2E integration | Gateway, allocator, Redis, control plane and service dependencies work together; 429, Retry-After, cached policy and asynchronous refill are verified. |
+| Performance / resilience | Representative peak and concurrent traffic, bursts, uneven gateway distribution, hot keys, Redis slow/unavailable, gateway crash, partitions, expired grants, state loss and regional degradation. |
 | Implementation readiness | Configuration, ownership, runbooks, feature flags, policy versions and executable rollback steps. |
-| Security / InfoSec | Abuse scenarios, login/OTP protection, tenant isolation, audit controls and explicit approval. |
+| Security / InfoSec | Abuse scenarios, login/OTP state recovery, tenant isolation, sensitive-policy approval, audit controls and explicit approval. |
 | Operational readiness | Support model, incident procedures, alert thresholds, dashboards and capacity assumptions. |
 | SRE / observability handover | SLIs/SLOs, 429s, Redis latency, quota exhaustion, hot keys, stale policy and lease failures. |
 | Final Go / No-Go | Gate evidence, accepted residual risk, named decision owner, customer-impact criteria and rollback readiness. |
