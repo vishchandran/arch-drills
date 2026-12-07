@@ -4,13 +4,17 @@
 
 **Status:** Complete
 
-A bank operates 200 microservices supporting payments, fraud detection, accounts, customer profiles, notifications, and ledger processing. When the Payment Service calls the Fraud Service, it cannot depend on one fixed IP address: Fraud instances restart, scale, move between hosts, and become unhealthy. Payment first needs a reliable way to find eligible Fraud instances and choose one of them.
+A bank operates 200 microservices. Payment Service must call Fraud Service, but hard-coding `Payment → 10.2.8.17` fails when Fraud instances restart, scale, move, or become unhealthy.
 
-**Service discovery** solves that location problem. A registry records the available instances, readiness controls which instances may receive traffic, and internal load balancing selects an endpoint. These capabilities can operate without a service mesh.
+Payment must answer three questions:
 
-The bank also requires consistent workload identity, mutual TLS (mTLS), service authorization, bounded resilience, controlled traffic rollout, and correlated telemetry across Java, Go, Node.js, and Python services. The accepted design therefore adds **distributed data-plane proxies and a versioned mesh control plane** around the discovery and load-balancing foundation. Applications retain business logic; proxies enforce approved networking policy; the control plane distributes desired state outside the synchronous request path.
+1. **WHERE are the usable Fraud instances?** Service discovery.
+2. **WHICH usable instance should receive this request?** Internal load balancing.
+3. **HOW should the call behave securely and reliably?** Service mesh.
 
-Mesh adoption is justified by those cross-cutting requirements, not by the number of microservices. If the requirements disappear, discovery and internal load balancing remain the preferred simpler design. Numerical values are architecture exercises; production thresholds, vendors, owners, and sign-offs remain implementation decisions.
+Discovery and internal load balancing can exist without a mesh. The mesh is added because the bank needs consistent workload identity, mutual TLS (mTLS), service authorization, resilience, traffic policy, and telemetry across Java, Go, Node.js, and Python services. Applications keep business logic; distributed proxies enforce approved networking policy.
+
+Mesh adoption follows cross-cutting requirements, not service count. Exact vendors, thresholds, certificate lifetimes, owners, and sign-offs remain implementation decisions.
 
 ## Contents
 
@@ -41,7 +45,39 @@ Mesh adoption is justified by those cross-cutting requirements, not by the numbe
 
 ## Problem & Requirements
 
-The immediate problem is concrete: Payment must call Fraud, and Fraud may call Ledger, while all three services change capacity and placement continuously. Hard-coded addresses fail as soon as an instance is replaced. A registry lookup alone is also insufficient if it returns a process that is alive but not ready, or if every service implements security, retries, and telemetry differently.
+Payment calls Fraud, and Fraud may call Ledger, while all three change capacity and placement continuously. The architecture evolves only as the requirements demand.
+
+### Step 1 — Hard-coded endpoint
+
+```text
+Payment → Fraud IP
+```
+
+Instance replacement breaks the caller. The address is infrastructure state, not a stable service identity.
+
+### Step 2 — Service discovery
+
+```text
+Payment → discovery state → eligible Fraud endpoints
+```
+
+Discovery answers **WHERE** usable instances are.
+
+### Step 3 — Internal load balancing
+
+```text
+eligible Fraud endpoints → choose one healthy endpoint
+```
+
+Load balancing answers **WHICH instance** receives the request.
+
+### Step 4 — Service mesh
+
+```text
+Payment → local proxy → Fraud proxy → Fraud
+```
+
+The mesh governs **HOW** the call behaves: identity, mTLS, authorization, deadlines, approved retries, traffic policy, and telemetry.
 
 | Requirement | Decision and consequence |
 |---|---|
@@ -55,53 +91,38 @@ The immediate problem is concrete: Payment must call Fraud, and Fraud may call L
 | Regional independence | A healthy region must continue without another region or a remote control plane. |
 | Operability | Distinguish application, proxy, discovery, network, identity, authorization, control-plane, and downstream failures. |
 
-The architecture therefore develops in three steps:
-
-1. **Discover eligible instances.** Register dynamic endpoints and exclude instances that are not ready.
-2. **Select an endpoint.** Balance requests using health, locality, load, latency, and outlier state.
-3. **Standardize service communication.** Add the mesh only where common identity, security, resilience, routing, and telemetry justify its cost.
-
 Exact vendors, certificate lifetimes, retry budgets, policy thresholds, SLOs, and regional data contracts remain implementation decisions.
 
 ## Final Architecture
-
-The normal Payment-to-Fraud request path appears first. Regional autonomy and failover extend that baseline; they do not replace it.
-
-### Service-to-service runtime
 
 ![Service-to-service runtime architecture](assets/runtime-architecture.svg)
 
 [Open the scalable runtime architecture](assets/runtime-architecture.svg)
 
-Payment calls the logical Fraud service rather than an instance address. Its local proxy consumes discovery state, selects an eligible Fraud endpoint, establishes mTLS, applies the approved deadline and routing policy, and emits telemetry. The destination proxy authenticates Payment's workload identity, enforces service-level authorization, and forwards the request to Fraud. Fraud still owns the screening decision and other domain rules.
+Payment calls the logical service `Fraud`. Its local proxy already has recently distributed discovery state, chooses an eligible Fraud endpoint, and establishes mTLS with the Fraud proxy. The destination proxy checks whether Payment may invoke the Fraud API before forwarding the request.
 
-### Regional autonomy
-
-![Regional control and data planes](assets/regional-autonomy.svg)
-
-[Open the scalable regional autonomy diagram](assets/regional-autonomy.svg)
-
-The control plane distributes validated, versioned desired state to regional proxies. Those data-plane proxies enforce the state locally. Because the control plane is not a per-request hop, an outage freezes management changes but does not immediately stop traffic already covered by valid local discovery and last-known-good (LKG) policy.
-
-### Locality and failover
-
-![Locality-aware routing and failover](assets/locality-routing.svg)
-
-[Open the scalable locality-routing diagram](assets/locality-routing.svg)
-
-Normal routing prefers healthy, performant same-AZ capacity, then another AZ in the same region. Cross-region routing is an explicit recovery decision subject to compliance, capacity, data readiness, and dependency health.
+The registry and control plane update local proxy state asynchronously. Neither is an inline hop for every request. The control plane distributes versioned policy, identity, and routing configuration; the proxies enforce it on live traffic.
 
 ## End-to-End Flow
 
-1. **Register the instance.** A new Fraud instance publishes its endpoint, locality, version, and workload identity. It does not receive production traffic until readiness succeeds.
-2. **Distribute discovery state.** The registry's eligible endpoint set reaches Payment's local data plane. Payment does not synchronously query the registry for every request.
-3. **Select an endpoint.** The local proxy prefers a healthy, performant same-AZ Fraud instance, then another AZ in the region. Outlier and saturation signals can override locality.
-4. **Establish trust.** Payment presents its workload identity over mTLS. Fraud's proxy verifies the identity and the trust chain; Payment also verifies Fraud.
-5. **Authorize the call.** The destination proxy checks whether Payment may invoke the Fraud operation. This service permission does not approve the payment itself.
-6. **Bound the work.** The caller deadline limits total waiting. One designated layer may retry only a safe operation, using bounded attempts, exponential backoff, jitter, and a retry budget.
-7. **Run domain logic.** Fraud evaluates the transaction. If its workflow calls Ledger, the same discovery, identity, authorization, and resilience sequence applies to that hop.
-8. **Observe the result.** Applications and proxies emit correlated metrics, logs, traces, policy outcomes, and certificate signals.
-9. **Manage asynchronously.** The control plane validates, versions, distributes, and reconciles policy outside the live request path.
+1. Payment calls logical service `Fraud`.
+2. The Payment proxy uses recent discovery state to find eligible Fraud endpoints.
+3. It chooses one healthy endpoint.
+4. Payment and Fraud mutually authenticate through mTLS.
+5. The Fraud proxy checks whether Payment may invoke the Fraud API.
+6. The request reaches Fraud Service.
+7. Fraud executes business logic and may call Ledger through the same pattern.
+8. Applications and proxies emit correlated metrics, logs, and traces.
+
+### Ownership boundary
+
+| Owner | Responsibility |
+|---|---|
+| Application | Payment and fraud rules, transaction semantics, idempotency, and domain authorization. |
+| Mesh proxy | Transport identity, mTLS, service authorization, endpoint selection, routing, deadlines, approved retries, and telemetry. |
+| Control plane | Validate, version, and distribute desired proxy configuration outside the request path. |
+
+The mesh may authorize Payment to call Fraud. Fraud still decides whether the payment is legitimate.
 
 ## Component Responsibilities
 
@@ -131,6 +152,14 @@ Normal routing prefers healthy, performant same-AZ capacity, then another AZ in 
 | **Accepted:** unique workload identities | Shared certificates prevent reliable caller attribution and expand compromise blast radius. |
 | **Accepted:** versioned policy, regional canary, and LKG | Contains bad configuration and enables deterministic rollback and reconciliation. |
 | **Rejected:** mesh selection based only on service count | Discovery, LB, basic timeout, platform TLS, and observability may be sufficient when advanced cross-cutting requirements are absent. |
+| **Rejected:** hard-coded IP addresses | Instance replacement and scaling make addresses transient. |
+| **Rejected:** registry or control-plane lookup on every request | Both distribute state asynchronously and must not become synchronous request dependencies. |
+| **Rejected:** retries in every layer | Independent retries multiply work and conflict with the caller's deadline. |
+| **Rejected:** business rules in proxies | Payment, Fraud, and Ledger own transaction and domain decisions. |
+| **Corrected:** HTTP 200 means healthy enough | A ready endpoint may still be slow, saturated, or an outlier. |
+| **Corrected:** always prefer same AZ | Locality yields to health and performance. |
+| **Rejected:** mesh replaces the API gateway or global traffic manager | The gateway governs north-south entry; global routing selects regions; the mesh governs east-west calls. |
+| **Corrected:** shorter certificates are automatically safer | Short lifetimes reduce exposure but increase dependence on reliable rotation. |
 
 ## Service Registry & Discovery
 
@@ -140,7 +169,16 @@ Service discovery answers a location question: **which Fraud instances are curre
 
 [Open the scalable instance-lifecycle diagram](assets/instance-lifecycle.svg)
 
-An instance registers before it becomes ready. **Liveness** answers whether the process is running; **readiness** answers whether it can safely receive production traffic. Once readiness passes, discovery may return the endpoint and the balancing layer may select it. Planned shutdown reverses the sequence: mark not ready, stop new traffic, drain in-flight requests, deregister, then terminate.
+The registration flow is separate from the request flow:
+
+```text
+start → register → liveness passes → readiness passes → eligible
+mark not ready → drain → deregister → terminate
+```
+
+**Liveness** asks whether the process is alive. **Readiness** asks whether it is safe to receive production traffic. Registered means the registry knows it exists; performant means it remains healthy enough to keep receiving work.
+
+**Registered, alive, ready, and performant are different states.**
 
 A crashed process cannot deregister itself. External health checks, heartbeats or leases, and TTL expiry must eventually remove it from the eligible set. Passive connection failures can accelerate avoidance while registry state converges.
 
@@ -150,15 +188,13 @@ During a registry outage, existing calls continue from recent discovery state. A
 
 ## Discovery Models & Internal Load Balancing
 
-Discovery provides the eligible set. Internal load balancing chooses one member of that set for the current request. Keeping those responsibilities separate makes failure analysis clearer: a registry can be correct while endpoint selection is poor, and a good load-balancing algorithm cannot repair stale registry data.
+Discovery provides the eligible set. Internal load balancing chooses one member for the request. Discovery can be correct while endpoint selection is poor; load balancing cannot repair stale discovery data.
 
-| Model | Use and trade-off |
-|---|---|
-| Client-side discovery | Client obtains endpoints and selects directly. Avoids an intermediary but couples every language/runtime to discovery and balancing behavior. |
-| Server-side discovery | Client calls a stable service abstraction; infrastructure discovers and selects an endpoint. Simplifies clients but adds infrastructure that must scale and remain available. |
-| Mesh proxy selection | Local proxy combines discovery and load balancing with security, resilience, routing, and telemetry. Adds runtime and operational cost. |
-
-With client-side discovery, Payment receives Fraud endpoints and chooses one itself. With server-side discovery, Payment calls a stable intermediary that performs discovery and selection. With the selected mesh model, Payment calls through its local proxy, which performs selection consistently across programming languages while also enforcing approved mesh controls.
+| Model | Who chooses? | Benefit | Cost |
+|---|---|---|---|
+| Client-side discovery | Application/client | No intermediary | Repeated libraries and governance across languages. |
+| Server-side discovery | Infrastructure intermediary | Simpler clients | Intermediary must scale and remain available. |
+| Mesh proxy | Local proxy | Consistent discovery, LB, security, resilience, and telemetry | More runtime and operational complexity. |
 
 Round robin is simple; least-requests or concurrency-aware selection better reflects unequal work. Connection count alone may misrepresent load under pooled or multiplexed protocols. A slow endpoint returning HTTP 200 is technically alive but may still be ejected when its latency is abnormal relative to peers.
 
@@ -166,7 +202,7 @@ Locality normally follows **same AZ → same region/different AZ → another reg
 
 ## Mesh Control & Data Planes
 
-Discovery and load balancing are sufficient when the requirement is only to find and select instances. The mesh is introduced because the bank also needs the same workload security, resilience, traffic, and telemetry behavior across many services and language stacks.
+If every Java, Go, Node.js, and Python service implements mTLS, service authorization, retries, routing, and telemetry independently, behavior becomes inconsistent. The mesh standardizes those cross-cutting concerns.
 
 | Capability | Definition and runtime placement |
 |---|---|
@@ -176,39 +212,23 @@ Discovery and load balancing are sufficient when the requirement is only to find
 | Traffic splitting | Control plane defines versions and weights; data plane routes the actual traffic share. |
 | Telemetry | Control plane configures collection and propagation; data plane generates runtime signals. |
 
-The **data plane** is the distributed set of proxies that handles live east-west traffic between services. A sidecar is one deployment pattern in which the proxy runs beside the workload; the architectural requirement is local, distributed enforcement rather than a particular packaging model. The **control plane** validates and distributes desired routing, security, resilience, and telemetry configuration. It does not forward every Payment request.
+The **data plane** is the distributed set of proxies handling live east-west traffic. A sidecar is one way to run a proxy beside its workload. The **control plane** defines, versions, and distributes desired configuration.
+
+**Control plane tells proxies what to do. Data-plane proxies do it on live traffic.**
 
 Consider a chronological outage:
 
-1. Before the outage, the control plane sends versioned policy and trust configuration to the Payment and Fraud proxies.
-2. Each proxy validates and acknowledges the configuration, then enforces it locally on live requests.
-3. The control plane becomes unavailable. Existing Payment → Fraud traffic continues when the proxies still hold valid discovery state, policy, and credentials.
-4. Policy changes and rollout progression stop. Configuration age and drift become operational signals.
-5. New instances may be unable to obtain required discovery, identity, or policy state and therefore must not be treated as usable capacity.
-6. When the control plane recovers, proxies reconcile to the explicitly approved version rather than blindly accepting whichever update appears newest.
+1. Before failure, proxies hold valid discovery state, policy, and trust configuration.
+2. The control plane goes down. Existing traffic continues from that local state.
+3. Configuration changes and rollouts freeze; operators monitor configuration age and drift.
+4. New workloads remain ineligible if required identity or policy cannot arrive.
+5. After recovery, proxies reconcile to the approved desired version.
 
 Last-known-good state protects availability but has limits. Cached configuration does not extend certificate validity or guarantee that stale authorization remains safe after a critical security change.
 
 ## Reliability & Failure Modes
 
-Reliability controls protect the caller and the dependency, but they do not make an unsafe business operation retryable. Payment owns the operation's deadline and idempotency semantics; the mesh may execute an approved policy only when ownership is explicit.
-
-| Failure | Containment and recovery |
-|---|---|
-| Slow Fraud dependency | Stop at the caller deadline. Retry only safe failures under one owner, a total deadline, bounded attempts, backoff, jitter, and a retry budget. |
-| Persistent dependency failure | Open the circuit and fail fast; use a limited half-open probe to test recovery. |
-| One slow but ready endpoint | Reduce traffic or eject the outlier; investigate CPU, memory, runtime pauses, connection pools, network, and downstream latency. |
-| Registry outage | Continue existing traffic from recent endpoints; freeze topology-dependent changes and reconcile after recovery. |
-| Stale endpoint | Use health, lease/TTL, passive failures, and bounded connection timeouts to stop selection. |
-| Control-plane outage | Continue with safe LKG policy; freeze rollout. Apply predefined security semantics when stale policy becomes unsafe. |
-| Local proxy failure | Isolate and repair the affected workload; other proxies continue. |
-| Partial certificate expiry | Remove affected workloads from eligible traffic. Continue on valid capacity only when it has sufficient headroom. |
-| Retry amplification | Remove retries from competing layers. Four layers with three attempts each can produce up to 81 downstream attempts. |
-| AZ loss | Use pre-sized survivor capacity, admission controls, and priority shedding. Autoscaling does not provide instant failure capacity. |
-
-Circuit state and business failure policy are different. Circuit **OPEN** stops dependency calls. For a high-value payment that requires Fraud approval, business behavior should **fail closed** by rejecting, holding, or routing to manual review rather than interpreting unavailability as approval.
-
-### How the controls work together
+Use one Payment → Fraud call to define the controls:
 
 - **Timeout/deadline:** limits how long Payment waits across the whole call, including connection setup and any approved retry.
 - **Retry:** makes another attempt only for a safe failure and within the remaining deadline. Exponential backoff spaces attempts; jitter prevents callers from retrying in lockstep.
@@ -217,20 +237,18 @@ Circuit state and business failure policy are different. Circuit **OPEN** stops 
 - **Outlier detection:** removes one abnormal Fraud instance while healthy peers continue; it is different from declaring the whole Fraud service unavailable.
 - **Connection and concurrency limits:** bound in-flight work. When queues fill, backpressure or controlled rejection protects Fraud and its dependencies.
 
-Retry multiplication is the key warning. If a gateway, Payment, the Payment proxy, and Fraud each make three attempts, one original request can cause up to **3 × 3 × 3 × 3 = 81** downstream attempts. The accepted design assigns one retry owner. A read-only lookup with an idempotent contract may qualify; a payment mutation without a safe idempotency protocol does not.
+If a gateway, Payment, the Payment proxy, and Fraud each make three attempts, one request can produce up to **3 × 3 × 3 × 3 = 81** attempts. One layer owns retries. A safe idempotent lookup may qualify; a payment mutation without a safe idempotency protocol does not.
 
-### Failure sequence examples
+### Business failure is a separate decision
 
-| Event sequence | What continues, degrades, or fails safely |
-|---|---|
-| Fraud instance crashes | Connection attempts fail; passive signals and lease/health expiry remove the stale endpoint. Other ready instances continue if they have capacity. |
-| Readiness fails before shutdown | New traffic stops, in-flight work drains, and the endpoint deregisters before termination. |
-| Registry becomes unavailable | Known endpoints continue from recent state; topology changes and new capacity are delayed until reconciliation. |
-| Local proxy fails | Its workload is isolated or marked unready; other workloads and proxies continue. |
-| Authorization policy wrongly denies Payment | The bounded canary shows denials; rollout freezes and the approved LKG version is restored. Requests fail closed during the unsafe interval. |
-| Retry storm begins | Retry budgets, concurrency limits, and circuit breaking reduce amplification; operators remove duplicate retry owners and protect critical traffic. |
-| AZ fails | Surviving AZ capacity absorbs traffic only within proven headroom; admission control and priority shedding prevent a second collapse. |
-| Region fails | Cross-region routing occurs only under the approved recovery plan with compliant data, identity, downstream health, and safe capacity. |
+Circuit **OPEN** means stop calling an unhealthy dependency. **Fail closed** means do not allow the business action without required assurance. If Fraud is unavailable for a high-value payment, the mesh may stop repeated calls, but Payment must reject, hold, or route the transaction to manual review. Fraud unavailable never means payment approved.
+
+### Other runtime failures
+
+- A crashed Fraud instance produces connection failures until passive signals and lease/health expiry remove the stale endpoint; healthy peers continue within capacity.
+- A failed local proxy isolates its workload; other proxies continue.
+- A partial certificate expiry removes affected workloads from eligibility. The valid fleet continues only if it has safe capacity.
+- A retry storm is contained with one retry owner, budgets, concurrency limits, breakers, and load shedding.
 
 ## Security
 
@@ -258,11 +276,9 @@ If an old certificate has already expired, overlap is no longer a recovery mecha
 
 [Open the scalable configuration-safety diagram](assets/configuration-safety.svg)
 
-Use immutable, explicitly versioned configuration for deterministic rollback, auditability, drift detection, and reconciliation. Validation must cover schema, static references, semantic policy, and critical allowed paths such as Payment → Fraud and Fraud → Ledger. Valid syntax alone cannot establish operational safety: a syntactically valid deny rule can still stop every payment.
+The policy lifecycle is **author → validate → version → canary → observe → expand or roll back**. Validation covers schema, references, semantics, and critical paths such as Payment → Fraud. Valid syntax is not enough: a valid deny rule can still stop every payment.
 
-Deploy first to a bounded service cohort and one region. Observe authorization denials, customer operations, latency, errors, retries, saturation, and dependencies before progressive expansion. Restore the versioned LKG state when a gate fails.
-
-If control-plane failure interrupts a partial rollout, freeze the rollout and let proxies use their current valid version when policy semantics permit. After recovery, confirm the approved desired version before reconciliation. A critical security exposure may require an emergency path or fail-closed behavior for affected operations.
+Deploy to one bounded cohort and region first. Observe denials, business outcomes, latency, errors, retries, and saturation. If a gate fails, stop expansion and restore the versioned last-known-good (LKG) configuration. LKG helps recover from a bad new change; it does not prove that stale policy remains safe indefinitely.
 
 ## Traffic Management
 
@@ -275,8 +291,6 @@ Traffic management changes **where requests go**. It does not deploy application
 | Weighted and version routing | Send an explicit share to a service version; scope by service, cohort, and region and verify capacity. |
 | Traffic shadowing | Copy production requests to a candidate and ignore its response. Suppress side effects and never duplicate a banking write. |
 
-Locality-aware routing normally keeps Payment and Fraud in the same AZ to reduce latency and network cost. If the local Fraud endpoints become slow or saturated, the proxy may choose healthy capacity in another AZ. Cross-region routing is a recovery action with additional compliance, capacity, identity, data, and downstream-readiness checks.
-
 A canary combines weighted routing with observation: expose a small share to Fraud v2, compare it with the baseline, then expand only when customer outcomes and technical signals remain healthy. Blue/green switches between two complete environments and depends on continued contract and data compatibility. Shadowing is diagnostic only; its copied banking requests must not create side effects.
 
 Fraud v2 at p99 280 ms against a 200 ms service SLO fails its rollout gate even if 5xx and business results remain normal. Roll back, diagnose, fix, and canary again.
@@ -285,15 +299,15 @@ At 20%, p99 190 ms, retries three times normal, CPU at 85% and rising, and addit
 
 ## Observability
 
-| Signals | What they reveal |
+| Layer | Diagnostic signals |
 |---|---|
-| Request rate, p50/p95/p99, errors, timeouts, retries, breaker and outlier events | Service health, tail regression, amplification, and resilience actions. |
-| Proxy latency, connections, pools, queues, CPU/memory, response flags | Whether a failure sits in the application, proxy, network, or dependency. |
-| Discovery version/age, endpoint count, registration and readiness changes | Stale topology, slow convergence, or unusable new capacity. |
-| mTLS failures, authorization denials, certificate expiry/rotation, trust version | Identity, policy, and credential failures. |
-| Configuration version, drift, rollout cohort, regional propagation | Unsafe rollout, inconsistent enforcement, or stalled reconciliation. |
-| End-to-end traces and dependency maps | Time and failure location across Payment → proxies → Fraud → Ledger. |
-| Business outcomes, SLOs, and error-budget burn | Customer impact that infrastructure health alone may hide. |
+| Application | Business errors and processing latency. |
+| Proxy | Proxy latency, connections, pools, queues, and response flags. |
+| Discovery | Endpoint count, state age, registration, and readiness changes. |
+| Security | mTLS failures, authorization denials, certificate expiry, and trust version. |
+| Control plane | Configuration version, propagation, rollout cohort, and drift. |
+| Downstream | Service latency, errors, saturation, breakers, and outlier events. |
+| End-to-end | Traces, business outcomes, SLOs, and error-budget burn. |
 
 Metrics indicate whether something is wrong. Logs explain what happened within a component. Traces locate time and failure across the distributed request. Propagate trace and request identifiers across applications and proxies.
 
@@ -303,13 +317,23 @@ Dashboards, alerts, and runbooks must enable L1/L2 support to distinguish applic
 
 Availability depends on capacity **after** a failure. Routing policy cannot create the missing compute, connections, or downstream capacity.
 
+![Locality-aware routing and failover](assets/locality-routing.svg)
+
+[Open the scalable locality-routing diagram](assets/locality-routing.svg)
+
 Prefer same-AZ endpoints while they are healthy and performant. When local latency or saturation degrades, route to another AZ in the same region before considering cross-region traffic. Test cross-AZ connectivity with synthetic probes and controlled failure exercises rather than forcing every normal request across zones.
 
-Two AZs each operating at 60% cannot absorb all traffic after one AZ fails; the survivor would require approximately 120% of its capacity. Design N+1 headroom before failure, apply concurrency/admission controls, and shed or degrade lower-priority work to protect critical transaction traffic.
+Two AZs each operating at 60% cannot absorb all traffic after one AZ fails; the survivor would require approximately 120% of its capacity. Use N+1 headroom, admission controls, load shedding, and priority protection.
+
+**Plan capacity after failure, not before failure.**
+
+![Regional control and data planes](assets/regional-autonomy.svg)
+
+[Open the scalable regional autonomy diagram](assets/regional-autonomy.svg)
 
 Normal Canadian transactions use Canadian Payment, Fraud, and Ledger capacity. A synchronous US Fraud dependency adds cross-region latency, cost, data-residency concerns, and failure propagation. Cross-region routing requires an explicit decision supported by compliance, safe capacity, identity/certificates, data readiness, and downstream health.
 
-During a regional outage, global traffic management may direct new requests to an approved survivor, but the mesh only handles service-to-service routing within the permitted recovery design. Application deployment rollback, traffic failover, and database recovery are separate operations with separate owners and evidence.
+During a regional outage, global traffic management decides which approved region receives new requests. The mesh governs service-to-service calls within that regional or failover design. It does not perform global traffic steering, application rollback, or database recovery.
 
 ## Constraint Mutations
 
